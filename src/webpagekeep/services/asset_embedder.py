@@ -2,22 +2,13 @@ from __future__ import annotations
 
 import base64
 import mimetypes
-import re
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urldefrag, urljoin, urlsplit
 
 from bs4 import BeautifulSoup, Tag
+from tinycss2 import ast as css_ast
+import tinycss2
 from playwright.async_api import APIRequestContext
 
-
-_CSS_IMPORT_RE = re.compile(
-    r"@import\s+(?:url\(\s*)?(?P<quote>[\"']?)(?P<url>[^\"')\s;]+)"
-    r"(?P=quote)\s*\)?(?P<media>[^;]*);",
-    re.IGNORECASE,
-)
-_CSS_URL_RE = re.compile(
-    r"url\(\s*(?P<quote>[\"']?)(?P<url>[^\"')]+)(?P=quote)\s*\)",
-    re.IGNORECASE,
-)
 
 _RESOURCE_ATTRIBUTES: dict[str, tuple[str, ...]] = {
     "img": ("src",),
@@ -52,12 +43,24 @@ class AssetEmbedder:
         request: APIRequestContext,
         *,
         max_asset_bytes: int = 50 * 1024 * 1024,
+        max_total_fetch_bytes: int = 100 * 1024 * 1024,
+        max_fetches: int = 600,
         max_css_import_depth: int = 5,
+        preloaded_resources: dict[str, tuple[bytes, str]] | None = None,
     ) -> None:
         self._request = request
         self._max_asset_bytes = max_asset_bytes
+        self._max_total_fetch_bytes = max_total_fetch_bytes
+        self._max_fetches = max_fetches
         self._max_css_import_depth = max_css_import_depth
-        self._cache: dict[str, tuple[bytes, str] | None] = {}
+        self._fetched_bytes = 0
+        self._fetch_count = 0
+        self._fetch_limit_warning_added = False
+        self._cache: dict[str, tuple[bytes, str] | None] = {
+            self._cache_key(url): resource
+            for url, resource in (preloaded_resources or {}).items()
+        }
+        self._embedded_urls: set[str] = set()
         self.embedded_count = 0
         self.warnings: list[str] = []
 
@@ -93,6 +96,7 @@ class AssetEmbedder:
 
         await self._embed_stylesheets(soup, base_url, keep_scripts=keep_scripts)
         await self._embed_inline_styles(soup, base_url)
+        self._promote_lazy_resource_attributes(soup)
         await self._embed_html_resources(soup, base_url)
         self._absolutize_navigation_links(soup, base_url)
 
@@ -126,16 +130,36 @@ class AssetEmbedder:
                     del tag.attrs[attribute]
 
     async def _embed_external_scripts(self, soup: BeautifulSoup, base_url: str) -> None:
-        for script in soup.find_all("script", src=True):
-            source = str(script.get("src", "")).strip()
-            if not source or source.startswith("data:"):
+        for script in soup.find_all("script"):
+            source_value = script.get("src") or script.get("data-rocket-src")
+            if not isinstance(source_value, str) or not source_value.strip():
+                continue
+
+            source = source_value.strip()
+            if source.startswith("data:"):
                 continue
             absolute_url = urljoin(base_url, source)
+            self._restore_lazy_script_type(script)
+            script_type = str(script.get("type", "")).strip().lower()
+
+            # Inlining a module changes the base URL used by its relative import
+            # specifiers. Keep module/import-map scripts as absolute external refs
+            # rather than silently breaking their dependency graph.
+            if script_type in {"module", "importmap", "speculationrules"}:
+                script["src"] = absolute_url
+                self._remove_rocket_attributes(script)
+                self.warnings.append(
+                    f"Modül/import-map betiği tek dosyaya güvenle alınamadı: {absolute_url}"
+                )
+                continue
+
             fetched = await self._fetch_resource(absolute_url)
             if fetched is None:
                 # Keep an absolute URL as a best-effort fallback, and report that
                 # this particular script is not available offline.
                 script["src"] = absolute_url
+                self._remove_rocket_attributes(script)
+                self.warnings.append(f"Betik çevrimdışı kullanım için gömülemedi: {absolute_url}")
                 continue
 
             body, _mime = fetched
@@ -144,6 +168,28 @@ class AssetEmbedder:
             script.string = body.decode(encoding, errors="replace")
             for attribute in ("src", "integrity", "crossorigin", "referrerpolicy"):
                 script.attrs.pop(attribute, None)
+            self._remove_rocket_attributes(script)
+            self._note_embedded(absolute_url)
+
+    @staticmethod
+    def _remove_rocket_attributes(script: Tag) -> None:
+        for attribute in list(script.attrs):
+            if attribute.lower().startswith("data-rocket-"):
+                script.attrs.pop(attribute, None)
+
+    @staticmethod
+    def _restore_lazy_script_type(script: Tag) -> None:
+        """Restore WP Rocket's deferred script type before archiving it."""
+        original_type = script.get("data-rocket-type")
+        current_type = str(script.get("type", "")).strip().lower()
+        if original_type is not None:
+            restored = str(original_type).strip()
+            if restored:
+                script["type"] = restored
+            else:
+                script.attrs.pop("type", None)
+        elif current_type == "text/rocketlazyloadscript":
+            script.attrs.pop("type", None)
 
     @staticmethod
     def _charset_from_script(script: Tag) -> str | None:
@@ -179,17 +225,31 @@ class AssetEmbedder:
                         style_tag.attrs[attribute] = link.attrs[attribute]
                 style_tag.string = rewritten_css
                 link.replace_with(style_tag)
+                self._note_embedded(absolute_url)
                 continue
 
             if relations.intersection(_LINK_ASSET_RELATIONS):
                 # Preload links are only useful for known resource types. Other
                 # link relationships are navigation/document metadata, not assets.
                 as_type = str(link.get("as", "")).lower()
-                if "preload" in relations or "modulepreload" in relations:
-                    if not keep_scripts and (as_type == "script" or "modulepreload" in relations):
-                        continue
-                    if as_type not in {"font", "image", "style", "script", "fetch"} and "modulepreload" not in relations:
-                        continue
+                if "modulepreload" in relations:
+                    if keep_scripts:
+                        # Module scripts remain external for now so relative imports
+                        # keep their original base URL. Their preload must do the same.
+                        link["href"] = absolute_url
+                    else:
+                        link.decompose()
+                    continue
+                if "preload" in relations and as_type == "script":
+                    # External classic scripts are inlined above; if scripts are
+                    # disabled, their preload is unnecessary as well.
+                    link.decompose()
+                    continue
+                if "preload" in relations and as_type == "fetch" and not keep_scripts:
+                    link.decompose()
+                    continue
+                if "preload" in relations and as_type not in {"font", "image", "style", "fetch"}:
+                    continue
                 data_uri = await self._resource_as_data_uri(absolute_url)
                 if data_uri:
                     link["href"] = data_uri
@@ -206,7 +266,56 @@ class AssetEmbedder:
 
         for tag in soup.find_all(style=True):
             original_style = str(tag.get("style", ""))
-            tag["style"] = await self._rewrite_css(original_style, base_url)
+            tag["style"] = await self._rewrite_css(original_style, base_url, declaration=True)
+
+    @staticmethod
+    def _promote_lazy_resource_attributes(soup: BeautifulSoup) -> None:
+        """Promote common lazy-load data attributes to ordinary resource attrs."""
+        source_attributes = (
+            "data-rocket-lazy-src",
+            "data-lazy-src",
+            "data-src",
+            "data-original-src",
+            "data-original",
+            "data-lazyload-src",
+        )
+        srcset_attributes = (
+            "data-rocket-lazy-srcset",
+            "data-lazy-srcset",
+            "data-srcset",
+        )
+        lazy_attributes = set(source_attributes + srcset_attributes)
+
+        for tag in soup.find_all(["img", "source"]):
+            lazy_src = next(
+                (
+                    str(tag.get(attribute)).strip()
+                    for attribute in source_attributes
+                    if isinstance(tag.get(attribute), str) and str(tag.get(attribute)).strip()
+                ),
+                None,
+            )
+            current_src = str(tag.get("src", "")).strip()
+            if lazy_src and (
+                not current_src
+                or current_src.startswith(("data:", "about:blank"))
+                or current_src == "#"
+            ):
+                tag["src"] = lazy_src
+
+            lazy_srcset = next(
+                (
+                    str(tag.get(attribute)).strip()
+                    for attribute in srcset_attributes
+                    if isinstance(tag.get(attribute), str) and str(tag.get(attribute)).strip()
+                ),
+                None,
+            )
+            if lazy_srcset:
+                tag["srcset"] = lazy_srcset
+
+            for attribute in lazy_attributes:
+                tag.attrs.pop(attribute, None)
 
     async def _embed_html_resources(self, soup: BeautifulSoup, base_url: str) -> None:
         for tag_name, attributes in _RESOURCE_ATTRIBUTES.items():
@@ -287,51 +396,155 @@ class AssetEmbedder:
             if isinstance(action, str) and action.strip() and not action.startswith("#"):
                 form["action"] = urljoin(base_url, action)
 
-    async def _rewrite_css(self, css_text: str, base_url: str, depth: int = 0) -> str:
+    async def _rewrite_css(
+        self,
+        css_text: str,
+        base_url: str,
+        depth: int = 0,
+        *,
+        declaration: bool = False,
+    ) -> str:
         if depth > self._max_css_import_depth:
             self.warnings.append("CSS @import iç içe geçme sınırı aşıldı; bazı kaynaklar dışarıda kalabilir.")
             return css_text
 
-        # Resolve @import first. Its fetched stylesheet is rewritten against its
-        # own URL before it is represented as a data: stylesheet.
-        import_matches = list(_CSS_IMPORT_RE.finditer(css_text))
-        for match in reversed(import_matches):
-            raw_url = match.group("url").strip()
-            if raw_url.startswith(("data:", "blob:", "#")):
-                if raw_url.startswith("blob:"):
-                    self.warnings.append(f"Geçici blob: CSS kaynağı gömülemedi: {raw_url}")
-                continue
-            absolute_url = urljoin(base_url, raw_url)
-            fetched = await self._fetch_resource(absolute_url)
-            if fetched is None:
-                continue
-            body, _mime = fetched
-            imported_css = body.decode("utf-8", errors="replace")
-            imported_css = await self._rewrite_css(imported_css, absolute_url, depth + 1)
-            data_uri = self._to_data_uri(imported_css.encode("utf-8"), "text/css")
-            media = match.group("media").strip()
-            replacement = f'@import url("{data_uri}")'
-            if media:
-                replacement += f" {media}"
-            replacement += ";"
-            css_text = css_text[: match.start()] + replacement + css_text[match.end() :]
+        if declaration:
+            tokens = tinycss2.parse_component_value_list(css_text, skip_comments=False)
+            await self._rewrite_css_components(tokens, base_url, depth)
+            return tinycss2.serialize(tokens)
 
-        # Rewrite url(...) references in rules, including fonts and background images.
-        matches = list(_CSS_URL_RE.finditer(css_text))
-        for match in reversed(matches):
-            raw_url = match.group("url").strip()
-            if not raw_url or raw_url.startswith(("data:", "blob:", "#")):
+        rules = tinycss2.parse_stylesheet(css_text, skip_whitespace=False, skip_comments=False)
+        for rule in rules:
+            if getattr(rule, "type", None) == "at-rule" and getattr(rule, "lower_at_keyword", "") == "import":
+                await self._rewrite_css_import(rule, base_url, depth)
                 continue
-            absolute_url = urljoin(base_url, raw_url)
-            data_uri = await self._resource_as_data_uri(absolute_url)
-            if not data_uri:
-                replacement_value = absolute_url
-            else:
-                replacement_value = data_uri
-            replacement = f'url("{replacement_value}")'
-            css_text = css_text[: match.start()] + replacement + css_text[match.end() :]
+            await self._rewrite_css_components(getattr(rule, "prelude", None), base_url, depth)
+            await self._rewrite_css_components(getattr(rule, "content", None), base_url, depth)
+        return tinycss2.serialize(rules)
 
-        return css_text
+    async def _rewrite_css_import(self, rule: object, base_url: str, depth: int) -> None:
+        prelude = getattr(rule, "prelude", None)
+        if not isinstance(prelude, list):
+            return
+        target = self._find_import_target(prelude)
+        if target is None:
+            return
+        token, raw_url = target
+        raw_url = raw_url.strip()
+        if not raw_url or raw_url.startswith(("data:", "blob:", "#")):
+            return
+
+        absolute_url = urljoin(base_url, raw_url)
+        if urlsplit(absolute_url).scheme.lower() not in {"http", "https"}:
+            return
+        fetched = await self._fetch_resource(absolute_url)
+        if fetched is None:
+            return
+        body, mime_type = fetched
+        if "css" not in mime_type.lower() and not absolute_url.lower().split("?", 1)[0].endswith(".css"):
+            return
+
+        imported_css = await self._rewrite_css(
+            body.decode("utf-8", errors="replace"),
+            absolute_url,
+            depth + 1,
+        )
+        data_uri = self._to_data_uri(imported_css.encode("utf-8"), "text/css")
+        self._set_css_url(token, data_uri)
+        self._note_embedded(absolute_url)
+
+    @staticmethod
+    def _find_import_target(prelude: list[object]) -> tuple[object, str] | None:
+        for token in prelude:
+            token_type = getattr(token, "type", "")
+            if token_type in {"whitespace", "comment"}:
+                continue
+            if token_type == "string":
+                return token, str(getattr(token, "value", ""))
+            if token_type == "url":
+                return token, str(getattr(token, "value", ""))
+            if token_type == "function" and str(getattr(token, "lower_name", "")) == "url":
+                value = AssetEmbedder._url_function_value(token)
+                if value is not None:
+                    return token, value
+            return None
+        return None
+
+    @staticmethod
+    def _url_function_value(token: object) -> str | None:
+        arguments = getattr(token, "arguments", None)
+        if not isinstance(arguments, list):
+            return None
+        meaningful = [item for item in arguments if getattr(item, "type", "") not in {"whitespace", "comment"}]
+        if len(meaningful) == 1 and getattr(meaningful[0], "type", "") == "string":
+            return str(getattr(meaningful[0], "value", ""))
+        value = tinycss2.serialize(arguments).strip()
+        return value or None
+
+    @staticmethod
+    def _set_css_url(token: object, value: str) -> None:
+        token_type = getattr(token, "type", "")
+        escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\a ")
+        if token_type == "url":
+            token.value = value
+            token.representation = f'url("{escaped}")'
+        elif token_type == "string":
+            token.value = value
+            token.representation = f'"{escaped}"'
+        elif token_type == "function" and str(getattr(token, "lower_name", "")) == "url":
+            token.arguments = [
+                css_ast.StringToken(
+                    token.source_line,
+                    token.source_column,
+                    value,
+                    f'"{escaped}"',
+                )
+            ]
+
+    async def _rewrite_css_components(
+        self,
+        tokens: object,
+        base_url: str,
+        depth: int,
+    ) -> None:
+        if not isinstance(tokens, list):
+            return
+        for token in tokens:
+            token_type = getattr(token, "type", "")
+            if token_type == "url" or (
+                token_type == "function" and str(getattr(token, "lower_name", "")) == "url"
+            ):
+                raw_url = (
+                    str(getattr(token, "value", ""))
+                    if token_type == "url"
+                    else self._url_function_value(token)
+                )
+                if not raw_url:
+                    continue
+                raw_url = raw_url.strip()
+                if raw_url.startswith(("data:", "blob:", "#")):
+                    if raw_url.startswith("blob:"):
+                        self.warnings.append(f"Geçici blob: CSS kaynağı gömülemedi: {raw_url}")
+                    continue
+                absolute_url = urljoin(base_url, raw_url)
+                if urlsplit(absolute_url).scheme.lower() not in {"http", "https"}:
+                    continue
+                fetched = await self._fetch_resource(absolute_url)
+                if fetched is None:
+                    continue
+                _body, mime_type = fetched
+                if not (mime_type.lower().startswith("image/") or "font" in mime_type.lower()):
+                    continue
+                data_uri = self._to_data_uri(_body, mime_type)
+                self._set_css_url(token, data_uri)
+                self._note_embedded(absolute_url)
+                continue
+
+            nested = getattr(token, "arguments", None)
+            if not isinstance(nested, list):
+                nested = getattr(token, "content", None)
+            if isinstance(nested, list):
+                await self._rewrite_css_components(nested, base_url, depth)
 
     async def _resource_as_data_uri(self, url: str) -> str | None:
         if url.startswith("data:"):
@@ -349,38 +562,64 @@ class AssetEmbedder:
         if fetched is None:
             return None
         body, mime_type = fetched
+        self._note_embedded(url)
         return self._to_data_uri(body, mime_type)
 
     async def _fetch_resource(self, url: str) -> tuple[bytes, str] | None:
-        if url in self._cache:
-            return self._cache[url]
+        cache_key = self._cache_key(url)
+        if cache_key in self._cache:
+            return self._cache[cache_key]
+        if self._fetch_count >= self._max_fetches:
+            self._warn_fetch_limit("Ek kaynak isteği sınırına ulaşıldı; bazı kaynaklar gömülmedi.")
+            self._cache[cache_key] = None
+            return None
+        self._fetch_count += 1
 
         try:
             response = await self._request.get(url, timeout=25_000, fail_on_status_code=False)
             if not response.ok:
                 self.warnings.append(f"Kaynak alınamadı ({response.status}): {url}")
-                self._cache[url] = None
+                self._cache[cache_key] = None
                 return None
 
             body = await response.body()
             if len(body) > self._max_asset_bytes:
                 self.warnings.append(f"Kaynak boyut sınırını aştığı için gömülmedi: {url}")
-                self._cache[url] = None
+                self._cache[cache_key] = None
                 return None
+            if self._fetched_bytes + len(body) > self._max_total_fetch_bytes:
+                self._warn_fetch_limit("Ek kaynaklar için toplam indirme sınırına ulaşıldı; bazı kaynaklar gömülmedi.")
+                self._cache[cache_key] = None
+                return None
+            self._fetched_bytes += len(body)
 
             content_type = response.headers.get("content-type", "").split(";", 1)[0].strip()
-            if not content_type or content_type == "application/octet-stream":
+            if not content_type or content_type in {"application/octet-stream", "binary/octet-stream"}:
                 guessed, _encoding = mimetypes.guess_type(urlsplit(url).path)
                 content_type = guessed or content_type or "application/octet-stream"
 
             result = (body, content_type)
-            self._cache[url] = result
-            self.embedded_count += 1
+            self._cache[cache_key] = result
             return result
         except Exception as exc:  # Network failures should not abort the whole capture.
             self.warnings.append(f"Kaynak alınırken hata oluştu ({url}): {exc}")
-            self._cache[url] = None
+            self._cache[cache_key] = None
             return None
+
+    def _warn_fetch_limit(self, message: str) -> None:
+        if not self._fetch_limit_warning_added:
+            self.warnings.append(message)
+            self._fetch_limit_warning_added = True
+
+    @staticmethod
+    def _cache_key(url: str) -> str:
+        return urldefrag(url.strip()).url
+
+    def _note_embedded(self, url: str) -> None:
+        key = self._cache_key(url)
+        if key not in self._embedded_urls:
+            self._embedded_urls.add(key)
+            self.embedded_count += 1
 
     @staticmethod
     def _to_data_uri(body: bytes, mime_type: str) -> str:
