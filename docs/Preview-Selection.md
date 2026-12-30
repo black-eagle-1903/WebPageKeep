@@ -1,4 +1,4 @@
-# Preview & Selection — 0.3.0 design notes
+# Preview & Selection — design notes (introduced in 0.3.0; refined in 0.3.1)
 
 ## User flow
 
@@ -28,6 +28,12 @@ The picker generates a CSS path from the clicked element to `body`. Element IDs 
 ## Iframe handling
 
 Cross-origin iframe internals cannot be picked by the parent document's pointer handler, so the picker separately enumerates `iframe` and `frame` elements. Those frame elements can be selected or removed. In 0.3.0, selecting a frame retains its iframe element and URL; it does not yet inline the child document. The generated HTML includes a warning when iframe/frame elements remain.
+
+## Panel scrolling (0.3.1)
+
+The panel is a bounded flex column. Its header and footer do not shrink, and the central body has a viewport-relative maximum height, `min-height: 0`, and vertical overflow scrolling. This keeps the selection controls and confirmation actions reachable even when the selected-element or iframe/frame list is long. Horizontal overflow is clipped inside the body, and scroll chaining is contained there.
+
+The browser-level regression test creates a long iframe list and verifies that the body overflows internally while the footer remains inside the visible panel.
 
 ## Known limitations
 

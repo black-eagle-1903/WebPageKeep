@@ -34,10 +34,22 @@ PREVIEW_SELECTOR_SCRIPT = r"""() => {
           border-radius: 12px; box-shadow: 0 12px 40px rgba(0,0,0,.34);
           font: 13px/1.4 Segoe UI, Arial, sans-serif;
         }
-        header { padding: 13px 15px 10px; border-bottom: 1px solid #33435a; }
+        header {
+          flex: 0 0 auto;
+          padding: 13px 15px 10px;
+          border-bottom: 1px solid #33435a;
+        }
         .brand { font-size: 15px; font-weight: 700; letter-spacing: .1px; }
         .hint { margin-top: 4px; color: #b7c4d6; font-size: 11px; }
-        .body { padding: 11px 13px; overflow: auto; }
+        .body {
+          flex: 1 1 auto;
+          min-height: 0;
+          max-height: calc(100vh - 160px);
+          padding: 11px 13px;
+          overflow-x: hidden;
+          overflow-y: auto;
+          overscroll-behavior: contain;
+        }
         .label { margin: 2px 0 7px; color: #aebdd0; font-size: 10px; font-weight: 700; letter-spacing: .7px; text-transform: uppercase; }
         .modes { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
         button {
@@ -57,7 +69,14 @@ PREVIEW_SELECTOR_SCRIPT = r"""() => {
         .small { padding: 5px 7px; min-width: 34px; }
         .empty { color: #9eacc0; font-size: 11px; padding: 7px 2px; }
         .notice { margin-top: 9px; padding: 8px 9px; color: #d6e3f5; background: #263b55; border-radius: 7px; font-size: 10px; }
-        footer { border-top: 1px solid #33435a; padding: 10px 12px; display: flex; align-items: center; gap: 7px; }
+        footer {
+          flex: 0 0 auto;
+          border-top: 1px solid #33435a;
+          padding: 10px 12px;
+          display: flex;
+          align-items: center;
+          gap: 7px;
+        }
         .count { color: #b7c4d6; margin-right: auto; font-size: 11px; }
         .cancel { background: transparent; }
         .finish { border-color: #348a69; background: #176447; }
