@@ -10,6 +10,8 @@ from playwright.async_api import async_playwright
 from webpagekeep.domain.models import CaptureOptions, CaptureResult
 from webpagekeep.domain.url_utils import normalize_url
 from webpagekeep.services.asset_embedder import AssetEmbedder
+from webpagekeep.services.content_selection import apply_content_selection
+from webpagekeep.services.preview_selector import choose_content_selection
 from webpagekeep.services.response_collector import BrowserResponseCollector
 
 ProgressCallback = Callable[[str], None]
@@ -19,7 +21,7 @@ async def capture_page(
     options: CaptureOptions,
     progress: ProgressCallback | None = None,
 ) -> CaptureResult:
-    """Render a URL in headless Chromium and save a self-contained HTML file."""
+    """Render, preview/select page content, and save a self-contained HTML file."""
 
     def report(message: str) -> None:
         if progress is not None:
@@ -31,7 +33,7 @@ async def capture_page(
 
     report("Chromium başlatılıyor…")
     async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch(headless=True)
+        browser = await playwright.chromium.launch(headless=not options.show_preview)
         try:
             context = await browser.new_context(
                 viewport={
@@ -54,6 +56,14 @@ async def capture_page(
                 await page.wait_for_load_state("networkidle", timeout=min(options.timeout_ms, 15_000))
             except PlaywrightTimeoutError:
                 report("Ağ tamamen sakinleşmedi; mevcut sayfa durumu üzerinden devam ediliyor…")
+
+            # Show the interactive picker after the first render. The user can
+            # scroll the original page and select DOM regions in this same browser
+            # page; no second rendering engine or second navigation is involved.
+            if options.show_preview:
+                selection = await choose_content_selection(page, progress=report)
+            else:
+                selection = None
 
             report("Yazı tipleri ve tembel yüklenen görseller hazırlanıyor…")
             try:
@@ -123,6 +133,10 @@ async def capture_page(
             final_url = page.url
             page_title = await page.title()
             html = await page.content()
+            selection_warnings: tuple[str, ...] = ()
+            if selection is not None:
+                report("Seçilen içerik HTML belgesine uygulanıyor…")
+                html, selection_warnings = apply_content_selection(html, selection)
 
             report("CSS, font, görsel ve diğer kaynaklar HTML içine gömülüyor…")
             embedder = AssetEmbedder(
@@ -130,6 +144,7 @@ async def capture_page(
                 preloaded_resources=response_collector.resources,
             )
             embedder.warnings.extend(response_collector.warnings)
+            embedder.warnings.extend(selection_warnings)
             self_contained_html = await embedder.embed_document(
                 html,
                 final_url,

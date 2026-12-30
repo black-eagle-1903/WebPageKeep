@@ -1,11 +1,11 @@
 # WebPageKeep
 
-WebPageKeep captures a web page with headless Chromium and writes a single HTML file. Version 0.2.0 provides a PySide6 desktop interface and a separated asynchronous Playwright capture service. It collects successful visual-resource responses observed during the real browser render, reuses those responses during embedding, and falls back to authenticated context requests for references that were not observed in the browser network log.
+WebPageKeep previews a page in a visible Playwright Chromium window, lets the user choose DOM sections to keep or remove, and writes the resulting page as a single offline HTML file. Version 0.3.0 adds a pre-save Preview & Selection workflow to the PySide6 desktop application while retaining the separated asynchronous capture service and browser-response resource collection introduced in 0.2.0.
 
-## Current 0.2.0 scope
+## Current 0.3.0 scope
 
 - Enter one `http` / `https` URL and choose an output `.html` file.
-- Render with Playwright's headless Chromium at a 1440 × 1000 viewport.
+- Render with Playwright Chromium at a 1440 × 1000 viewport. A visible browser window is used for pre-save selection; the capture service can still run headless when `CaptureOptions.show_preview` is false.
 - Embed common page resources as Base64 data URIs: stylesheets, CSS imports and `url(...)` resources (including fonts and background images), images, lazy-image attributes, `srcset`, video posters, and selected link resources such as icons/preloads.
 - Collect successful image, font, stylesheet, and (when scripts are retained) JavaScript responses while Chromium renders the page. Reuse captured response bodies instead of unnecessarily downloading the same resources a second time; fetch any remaining referenced resources through the same browser context so navigation cookies remain available.
 - Parse CSS with `tinycss2` so quoted URLs, nested CSS blocks, and CSS `@import` rules can be processed without relying on the previous regular-expression-only parser.
@@ -13,7 +13,13 @@ WebPageKeep captures a web page with headless Chromium and writes a single HTML 
 - Reuse redirected and concurrently observed browser responses without double-counting or double-storing their bodies; response collection and fallback fetching have independent safety budgets.
 - By default remove `<script>` elements, inline event-handler attributes (`onclick`, etc.), `javascript:` URLs, and `<noscript>` blocks from the saved document.
 - Optional advanced mode keeps scripts and attempts to inline externally referenced classic scripts. External modules/import maps are left as absolute references with a warning because moving module code inline changes the base URL used for relative imports.
-- Run browser work outside the GUI thread so the window remains responsive.
+- Run browser work outside the GUI thread so the PySide6 window remains responsive.
+- Before saving, show an in-page selection panel inside the same Playwright Chromium page. Hovering highlights DOM elements; clicking selects them. Shift+click selects the nearest parent container.
+- Support two selection modes: keep only selected sections, or remove selected sections. Include mode keeps ancestor containers required to preserve page layout while removing unrelated sibling branches.
+- List iframe/frame elements separately so they can be included or excluded even when their cross-origin content cannot receive pointer events from the parent document. Selected iframe elements remain iframe elements; their child documents are not yet embedded.
+- Keep the preview panel and hover/selection decorations out of the saved HTML. The picker uses a Shadow DOM UI and removes its temporary styles/markers before HTML serialization.
+- Stop safely when include mode has no selected items or when a selected element cannot be matched in the serialized document; do not silently fall back to saving the full page.
+- Allow the user to cancel from the preview panel or by closing its Chromium window.
 
 ## Requirements
 
@@ -70,7 +76,8 @@ WebPageKeep/
 ├── LICENSE
 ├── README.md
 ├── docs/
-│   └── Grok-AppBuild-Review.md
+│   ├── Grok-AppBuild-Review.md
+│   └── Preview-Selection.md
 ├── src/
 │   └── webpagekeep/
 │       ├── __main__.py
@@ -81,12 +88,15 @@ WebPageKeep/
 │       ├── services/
 │       │   ├── asset_embedder.py
 │       │   ├── capture_service.py
+│       │   ├── content_selection.py
+│       │   ├── preview_selector.py
 │       │   └── response_collector.py
 │       └── ui/
 │           ├── capture_worker.py
 │           └── main_window.py
 └── tests/
     ├── test_asset_embedder.py
+    ├── test_content_selection.py
     ├── test_response_collector.py
     └── test_url_utils.py
 ```
@@ -94,11 +104,12 @@ WebPageKeep/
 ## Related design notes
 
 - [Grok AppBuild review and adopted ideas](docs/Grok-AppBuild-Review.md)
+- [Preview & Selection design notes](docs/Preview-Selection.md)
 
 ## Architecture boundaries
 
-- `domain`: capture options/results and input validation; no Qt or Playwright dependency.
-- `services`: browser navigation, waiting, HTML processing, and resource embedding; no UI widgets.
+- `domain`: capture options/results, selection models, and input validation; no Qt or Playwright dependency.
+- `services`: browser navigation, interactive preview selection, HTML pruning, resource collection, and embedding; no PySide6 widgets.
 - `ui`: PySide6 widgets and a `QThread` adapter that invokes the async capture service.
 - `app.py`: application composition and startup.
 
@@ -106,12 +117,22 @@ This leaves room to add a batch coordinator, notes/metadata, reading mode, captu
 
 ## Capture Engine 0.2 notes
 
-This milestone takes inspiration from the Grok AppBuild prototype's useful capture-engine concepts—collecting browser response bodies during the render, recursively processing imported CSS, bounding resource use, and separating the capture pipeline from the UI. The Grok artifact itself is a React/TanStack web application, not a PySide6 desktop project; its server-hosting scaffolding and post-capture-only preview are not part of this codebase.
+The 0.2 milestone took inspiration from the Grok AppBuild prototype's useful capture-engine concepts—collecting browser response bodies during the render, recursively processing imported CSS, bounding resource use, and separating the capture pipeline from the UI. The Grok artifact itself is a React/TanStack web application, not a PySide6 desktop project; its server-hosting scaffolding and post-capture-only preview are not part of this codebase.
 
-- Browser-response collection is bounded to 50 MiB per resource, 150 MiB total response bodies, and 400 unique response bodies (redirect aliases do not consume extra slots). The on-demand fallback fetcher is separately bounded to 50 MiB per resource, 100 MiB of additional bytes, and 600 fetches. These limits prevent a page with very large media or a runaway request stream from consuming unbounded memory.
+- Browser-response collection is bounded to 50 MiB per resource, 150 MiB total response bodies, and 400 unique response bodies (redirect aliases do not consume extra slots). The on-demand fallback fetcher is separately bounded to 50 MiB per resource, 100 MiB of additional bytes, and 600 fetches.
 - Common lazy attributes (`data-src`, `data-lazy-src`, `data-original`, `data-rocket-lazy-src`, and related `srcset` attributes) are promoted to ordinary resource attributes before embedding. Site-specific lazy-loading conventions may still require additional adapters.
 - WP Rocket's deferred external script references are recognized when scripts are retained. This does not guarantee that its loader, delayed execution behavior, or dependent remote APIs will work in the saved file.
-- External JavaScript modules and import maps are intentionally not converted into inline scripts. Their relative import resolution and dependency graph can break if an external module is moved into the HTML document; the file is left with an absolute reference and a warning instead.
+- External JavaScript modules and import maps are intentionally not converted into inline scripts. Their relative import resolution and dependency graph can break if an external module is moved into an inline script; the file is left with an absolute reference and a warning instead.
+
+## Preview & Selection 0.3 notes
+
+- The preview uses a visible Playwright Chromium window. The page is not copied to a second QtWebEngine or browser rendering surface; selection and capture operate on the same page instance.
+- A small toolbar is injected into the page's Shadow DOM. It supports hover highlighting, click selection, Shift+click parent selection, selected-item removal, and a separately generated iframe/frame list.
+- **Keep selected** mode retains selected nodes and the ancestor containers required to keep their layout context, while pruning unselected sibling branches. **Remove selected** mode removes the selected nodes from the document.
+- The selector is built from the element's DOM path and is checked again against serialized HTML. If an include selection no longer matches, capture stops rather than unexpectedly saving the full page.
+- The picker removes its host, highlight stylesheet, and temporary selection attributes before serializing HTML.
+- Iframe elements can be selected or removed. Their child documents are not yet archived into the main HTML; this is a follow-up milestone.
+- The selection panel is shown after the initial page load and before the lazy-load preparation pass. The user may scroll and inspect the page before confirming; the service then performs its bounded lazy-load pass. Selection reduces the saved HTML, but it does not yet avoid loading resources belonging to sections later excluded.
 
 ## Important limitations in this capture engine
 
@@ -121,4 +142,4 @@ The page's JavaScript is allowed to run inside the temporary Chromium session in
 
 For a capture, the wait strategy is `domcontentloaded`, an initial bounded `networkidle` wait, a progressive scroll/image-decode/font-ready pass, and a second bounded `networkidle` wait. A site with long polling or continuous network traffic may trigger a timeout warning; the capture then proceeds with the current rendered state.
 
-The next planned milestone is the pre-save Preview & Selection workflow. It is not part of version 0.2.0: users cannot yet choose DOM sections or iframe content before the final HTML is written.
+The next planned milestone is full iframe-document archiving, followed by article detection and a reading-oriented capture profile.

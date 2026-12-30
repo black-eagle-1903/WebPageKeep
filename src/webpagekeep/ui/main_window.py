@@ -31,7 +31,7 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("WebPageKeep")
-        self.resize(760, 520)
+        self.resize(780, 540)
         self._worker: CaptureWorker | None = None
         self._last_output: Path | None = None
         self._capture_succeeded = False
@@ -44,7 +44,7 @@ class MainWindow(QMainWindow):
 
         title = QLabel("WebPageKeep")
         title.setObjectName("appTitle")
-        subtitle = QLabel("Web sayfalarını tek dosyalık offline HTML olarak saklayın.")
+        subtitle = QLabel("Sayfayı önizleyin, istediğiniz bölümleri seçin ve offline HTML olarak saklayın.")
         subtitle.setObjectName("subtitle")
         layout.addWidget(title)
         layout.addWidget(subtitle)
@@ -78,7 +78,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.keep_scripts_checkbox)
 
         action_row = QHBoxLayout()
-        self.capture_button = QPushButton("Sayfayı yakala")
+        self.capture_button = QPushButton("Önizle ve kaydet")
         self.capture_button.setObjectName("primaryButton")
         self.capture_button.clicked.connect(self._start_capture)
         self.open_folder_button = QPushButton("Son dosyanın klasörünü aç")
@@ -202,6 +202,7 @@ class MainWindow(QMainWindow):
         self._worker.progress.connect(self._on_progress)
         self._worker.succeeded.connect(self._on_succeeded)
         self._worker.failed.connect(self._on_failed)
+        self._worker.cancelled.connect(self._on_cancelled)
         self._worker.finished.connect(self._on_worker_finished)
         self._worker.start()
 
@@ -233,6 +234,10 @@ class MainWindow(QMainWindow):
         self._append_log(f"HATA: {message}")
         QMessageBox.critical(self, "Yakalama başarısız", message)
 
+    def _on_cancelled(self, message: str) -> None:
+        self.status_label.setText("İşlem iptal edildi.")
+        self._append_log(f"İPTAL: {message}")
+
     def _on_worker_finished(self) -> None:
         self.capture_button.setEnabled(True)
         self.browse_button.setEnabled(True)
@@ -254,8 +259,9 @@ class MainWindow(QMainWindow):
         if self._worker is not None and self._worker.isRunning():
             QMessageBox.information(
                 self,
-                "Yakalama devam ediyor",
-                "Tarayıcı yakalaması tamamlanmadan WebPageKeep kapatılamaz.",
+                "İşlem devam ediyor",
+                "Önizleme veya yakalama tamamlanmadan WebPageKeep kapatılamaz. "
+                "İşlemi Chromium penceresindeki Vazgeç düğmesiyle sonlandırabilirsiniz.",
             )
             event.ignore()
             return
