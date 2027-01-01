@@ -1,6 +1,6 @@
 # WebPageKeep
 
-WebPageKeep previews a page in a visible Playwright Chromium window, lets the user choose DOM sections to keep or remove, and writes the resulting page as a single offline HTML file. Version 0.3.1 refines the pre-save Preview & Selection workflow in the PySide6 desktop application while retaining the separated asynchronous capture service and browser-response resource collection introduced in 0.2.0.
+WebPageKeep previews a page in a visible Playwright Chromium window, lets the user choose DOM sections to keep or remove, and writes the resulting page as a single offline HTML file. Version 0.3.2 improves CSS asset embedding and the pre-save Preview & Selection workflow in the PySide6 desktop application while retaining the separated asynchronous capture service and browser-response resource collection introduced in 0.2.0.
 
 ## Current 0.3.x scope
 
@@ -138,6 +138,10 @@ The 0.2 milestone took inspiration from the Grok AppBuild prototype's useful cap
 ## 0.3.1 — Preview panel scrolling
 
 The selection panel now constrains its central content area to the available viewport height. Long selection and iframe/frame lists scroll inside that area, while the heading and action footer remain visible. A Playwright browser test covers the long-list layout.
+
+## 0.3.2 — CSS asset embedding reliability
+
+CSS `url(...)` resources now use a recognized image/font file extension when the server reports a generic or plain-text MIME type. If a CSS asset cannot be embedded, its URL is made absolute instead of being left relative to the saved `file://` document, and a deduplicated warning is added to the capture result. This improves best-effort rendering and makes incomplete offline resources visible; an absolute fallback still requires network access when opened.
 
 ## Important limitations in this capture engine
 

@@ -282,3 +282,71 @@ async def test_modulepreload_stays_absolute_when_scripts_are_retained():
 
     assert 'href="https://example.test/assets/app.js"' in result
     assert 'data:text/javascript;base64,' not in result
+
+
+@pytest.mark.asyncio
+async def test_css_font_and_image_use_extension_when_server_reports_text_plain():
+    font_url = "https://example.test/fonts/reading.woff2"
+    image_url = "https://example.test/images/quote.svg"
+    request = FakeRequest(
+        {
+            font_url: (b"font-bytes", "text/plain"),
+            image_url: (b"<svg></svg>", "text/plain"),
+        }
+    )
+    embedder = AssetEmbedder(request)
+
+    result = await embedder.embed_document(
+        '<html><head><style>'
+        '@font-face{font-family:Reading;src:url("/fonts/reading.woff2") format("woff2")}'
+        '.quote{background-image:url("/images/quote.svg")}'
+        '</style></head><body></body></html>',
+        "https://example.test/article",
+        keep_scripts=False,
+    )
+
+    font_data = base64.b64encode(b"font-bytes").decode("ascii")
+    image_data = base64.b64encode(b"<svg></svg>").decode("ascii")
+    assert f"data:font/woff2;base64,{font_data}" in result
+    assert f"data:image/svg+xml;base64,{image_data}" in result
+    assert not any("CSS kaynağı çevrimdışı" in warning for warning in embedder.warnings)
+
+
+@pytest.mark.asyncio
+async def test_unavailable_relative_css_resource_is_made_absolute_and_warned():
+    missing_url = "https://example.test/images/missing.webp"
+    request = FakeRequest({})
+    embedder = AssetEmbedder(request)
+
+    result = await embedder.embed_document(
+        '<html><head><style>.hero{background-image:url("/images/missing.webp")}</style>'
+        '</head><body></body></html>',
+        "https://example.test/article",
+        keep_scripts=False,
+    )
+
+    assert f'url("{missing_url}")' in result
+    assert any(
+        "CSS kaynağı çevrimdışı HTML içine gömülemedi" in warning and missing_url in warning
+        for warning in embedder.warnings
+    )
+    assert request.calls == [missing_url]
+
+
+@pytest.mark.asyncio
+async def test_css_fallback_warning_is_deduplicated_for_repeated_url():
+    missing_url = "https://example.test/images/missing.png"
+    embedder = AssetEmbedder(FakeRequest({}))
+
+    result = await embedder.embed_document(
+        '<html><head><style>'
+        '.one{background:url("/images/missing.png")}'
+        '.two{mask-image:url("/images/missing.png")}'
+        '</style></head><body></body></html>',
+        "https://example.test/article",
+        keep_scripts=False,
+    )
+
+    assert result.count(missing_url) == 2
+    warnings = [item for item in embedder.warnings if "CSS kaynağı çevrimdışı" in item]
+    assert len(warnings) == 1

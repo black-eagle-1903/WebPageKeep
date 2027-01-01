@@ -61,6 +61,7 @@ class AssetEmbedder:
             for url, resource in (preloaded_resources or {}).items()
         }
         self._embedded_urls: set[str] = set()
+        self._css_fallback_urls: set[str] = set()
         self.embedded_count = 0
         self.warnings: list[str] = []
 
@@ -531,11 +532,22 @@ class AssetEmbedder:
                     continue
                 fetched = await self._fetch_resource(absolute_url)
                 if fetched is None:
+                    # A relative URL must not be left relative in a saved file:
+                    # its base would become the file:// location instead of the
+                    # original document URL. Keep an absolute best-effort link and
+                    # tell the user that this asset is not available offline.
+                    self._set_css_url(token, absolute_url)
+                    self._warn_css_fallback(absolute_url)
                     continue
-                _body, mime_type = fetched
+
+                body, response_mime = fetched
+                mime_type = self._css_resource_mime_type(absolute_url, response_mime)
                 if not (mime_type.lower().startswith("image/") or "font" in mime_type.lower()):
+                    self._set_css_url(token, absolute_url)
+                    self._warn_css_fallback(absolute_url)
                     continue
-                data_uri = self._to_data_uri(_body, mime_type)
+
+                data_uri = self._to_data_uri(body, mime_type)
                 self._set_css_url(token, data_uri)
                 self._note_embedded(absolute_url)
                 continue
@@ -545,6 +557,28 @@ class AssetEmbedder:
                 nested = getattr(token, "content", None)
             if isinstance(nested, list):
                 await self._rewrite_css_components(nested, base_url, depth)
+
+    @staticmethod
+    def _css_resource_mime_type(url: str, response_mime: str) -> str:
+        """Prefer a recognized image/font extension over a generic server MIME."""
+        declared = response_mime.strip().lower()
+        if declared not in {"", "application/octet-stream", "binary/octet-stream", "text/plain"}:
+            return declared
+
+        guessed, _encoding = mimetypes.guess_type(urlsplit(url).path)
+        if guessed and (guessed.startswith("image/") or "font" in guessed.lower()):
+            return guessed
+        return declared or guessed or "application/octet-stream"
+
+    def _warn_css_fallback(self, url: str) -> None:
+        """Report a CSS asset that remains external, once per absolute URL."""
+        key = self._cache_key(url)
+        if key in self._css_fallback_urls:
+            return
+        self._css_fallback_urls.add(key)
+        self.warnings.append(
+            f"CSS kaynağı çevrimdışı HTML içine gömülemedi; mutlak URL olarak bırakıldı: {url}"
+        )
 
     async def _resource_as_data_uri(self, url: str) -> str | None:
         if url.startswith("data:"):
